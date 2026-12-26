@@ -1,19 +1,26 @@
-use egui::{Align2, Color32, Key, Order, RichText, ScrollArea, Sense, TextEdit, Vec2, Window};
+use std::path::PathBuf;
+
+use egui::{
+    Align2, Color32, FontId, Key, Order, Rect, RichText, Rounding, ScrollArea, Sense, TextEdit,
+    Vec2, Window,
+};
 
 use crate::app::LightCodeApp;
-use crate::fs_ops;
+use crate::model::FileEntry;
+use crate::services::fs as fs_svc;
 use crate::theme::Palette;
+use crate::ui::{icons, widgets};
 
-pub fn draw_quick_open(app: &mut LightCodeApp, ctx: &egui::Context) {
+pub fn draw(app: &mut LightCodeApp, ctx: &egui::Context) {
     if !app.quick_open_visible {
         return;
     }
 
-    let mut scored: Vec<(i32, &crate::types::FileEntry)> = app
+    let mut scored: Vec<(i32, &FileEntry)> = app
         .workspace_files
         .iter()
         .filter_map(|entry| {
-            let s = fs_ops::fuzzy_match(&app.quick_open_query, &entry.rel_path)?;
+            let s = fs_svc::fuzzy_match(&app.quick_open_query, &entry.rel_path)?;
             Some((s, entry))
         })
         .collect();
@@ -24,7 +31,7 @@ pub fn draw_quick_open(app: &mut LightCodeApp, ctx: &egui::Context) {
         app.quick_open_selected = 0;
     }
 
-    let mut open_choice: Option<(std::path::PathBuf, String)> = None;
+    let mut open_choice: Option<(PathBuf, String)> = None;
     let mut close_modal = false;
 
     ctx.input(|i| {
@@ -53,23 +60,26 @@ pub fn draw_quick_open(app: &mut LightCodeApp, ctx: &egui::Context) {
         .collapsible(false)
         .resizable(false)
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 72.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 48.0))
         .fixed_size(Vec2::new(560.0, 360.0))
         .show(ctx, |ui| {
+            let modal_w = ui.available_width();
             let resp = ui.add(
                 TextEdit::singleline(&mut app.quick_open_query)
-                    .hint_text("Type file name to open... (Esc to close)")
-                    .desired_width(f32::INFINITY)
-                    .font(egui::FontId::monospace(13.5)),
+                    .hint_text("Search files by name...")
+                    .desired_width(modal_w - 4.0)
+                    .font(FontId::proportional(13.5)),
             );
             if app.focus_quick_open {
                 resp.request_focus();
                 app.focus_quick_open = false;
             }
-            ui.separator();
+            ui.add_space(4.0);
+            widgets::hairline(ui);
+            ui.add_space(4.0);
 
             if scored.is_empty() {
-                ui.label(RichText::new("No matching files.").color(Palette::TEXT_MUTED));
+                ui.label(RichText::new("No matching files").size(12.0).color(Palette::TEXT_MUTED));
             } else {
                 ScrollArea::vertical()
                     .id_salt("quick_open_scroll")
@@ -77,10 +87,9 @@ pub fn draw_quick_open(app: &mut LightCodeApp, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         for (idx, (_, entry)) in scored.iter().enumerate() {
                             let selected = idx == app.quick_open_selected;
-                            let (rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 24.0),
-                                Sense::click(),
-                            );
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(modal_w, 26.0), Sense::click());
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let bg = if selected {
                                 Palette::BG_SELECTED
                             } else if resp.hovered() {
@@ -88,21 +97,43 @@ pub fn draw_quick_open(app: &mut LightCodeApp, ctx: &egui::Context) {
                             } else {
                                 Color32::TRANSPARENT
                             };
-                            ui.painter().rect_filled(rect, 3.0, bg);
-                            ui.painter().text(
-                                egui::pos2(rect.left() + 8.0, rect.center().y),
+                            ui.painter().rect_filled(rect, Rounding::same(4.0), bg);
+
+                            let icon_rect = Rect::from_center_size(
+                                egui::pos2(rect.left() + 14.0, rect.center().y),
+                                Vec2::splat(15.0),
+                            );
+                            icons::draw_file_icon(ui.painter(), icon_rect, &entry.name);
+
+                            let split_x = rect.left() + (rect.width() * 0.45);
+                            let name_clip = Rect::from_min_max(
+                                egui::pos2(rect.left() + 28.0, rect.top()),
+                                egui::pos2(split_x - 6.0, rect.bottom()),
+                            );
+                            widgets::draw_clipped_text(
+                                ui,
+                                name_clip,
+                                egui::pos2(rect.left() + 28.0, rect.center().y),
                                 Align2::LEFT_CENTER,
                                 &entry.name,
-                                egui::FontId::monospace(12.5),
+                                FontId::proportional(12.5),
                                 if selected { Palette::TEXT_BRIGHT } else { Palette::TEXT },
                             );
-                            ui.painter().text(
+
+                            let path_clip = Rect::from_min_max(
+                                egui::pos2(split_x, rect.top()),
+                                egui::pos2(rect.right() - 8.0, rect.bottom()),
+                            );
+                            widgets::draw_clipped_text(
+                                ui,
+                                path_clip,
                                 egui::pos2(rect.right() - 8.0, rect.center().y),
                                 Align2::RIGHT_CENTER,
                                 &entry.rel_path,
-                                egui::FontId::monospace(11.0),
+                                FontId::proportional(11.2),
                                 Palette::TEXT_MUTED,
                             );
+
                             if resp.clicked() {
                                 open_choice = Some((entry.path.clone(), entry.rel_path.clone()));
                             }

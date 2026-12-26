@@ -20,12 +20,12 @@ pub enum GitChangeKind {
 impl GitChangeKind {
     pub fn badge(self) -> &'static str {
         match self {
-            GitChangeKind::Modified => "M",
-            GitChangeKind::Added => "A",
-            GitChangeKind::Deleted => "D",
-            GitChangeKind::Renamed => "R",
-            GitChangeKind::Untracked => "U",
-            GitChangeKind::Conflict => "!",
+            Self::Modified => "M",
+            Self::Added => "A",
+            Self::Deleted => "D",
+            Self::Renamed => "R",
+            Self::Untracked => "U",
+            Self::Conflict => "!",
         }
     }
 }
@@ -33,7 +33,6 @@ impl GitChangeKind {
 #[derive(Debug, Clone)]
 pub struct GitFileEntry {
     pub rel_path: String,
-    pub abs_path: PathBuf,
     pub kind: GitChangeKind,
     pub staged: bool,
 }
@@ -47,6 +46,22 @@ pub struct GitStatusSnapshot {
     pub staged: Vec<GitFileEntry>,
     pub unstaged: Vec<GitFileEntry>,
     pub untracked: Vec<GitFileEntry>,
+}
+
+impl GitStatusSnapshot {
+    pub fn total_changes(&self) -> usize {
+        self.staged.len() + self.unstaged.len() + self.untracked.len()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CommitEntry {
+    pub hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub author: String,
+    pub date: String,
+    pub refs: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,12 +80,6 @@ pub struct SearchMatch {
     pub line_text: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct DiffLine {
-    pub kind: DiffLineKind,
-    pub text: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineKind {
     Header,
@@ -78,6 +87,12 @@ pub enum DiffLineKind {
     Add,
     Remove,
     Context,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -90,8 +105,9 @@ pub enum TabContent {
     Diff {
         staged: bool,
         lines: Vec<DiffLine>,
+        split_rows: Vec<crate::services::git::SplitDiffRow>,
     },
-    BinaryOrError(String),
+    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +130,13 @@ impl OpenTab {
     pub fn is_diff(&self) -> bool {
         matches!(self.content, TabContent::Diff { .. })
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum ExplorerPrompt {
+    NewFile { parent_dir: PathBuf },
+    NewFolder { parent_dir: PathBuf },
+    Rename { path: PathBuf, original_name: String },
 }
 
 #[derive(Debug, Clone)]

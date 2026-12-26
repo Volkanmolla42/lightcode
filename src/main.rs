@@ -1,13 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod fs_ops;
-mod git_ops;
-mod syntax;
-mod terminal;
+mod model;
+mod services;
+mod state;
 mod theme;
-mod types;
 mod ui;
+mod worker;
 
 use std::path::PathBuf;
 

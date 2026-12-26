@@ -1,4 +1,10 @@
+pub mod activity_bar;
 pub mod editor;
+pub mod explorer;
+pub mod icons;
 pub mod quick_open;
-pub mod sidebar;
-pub mod terminal_ui;
+pub mod search;
+pub mod source_control;
+pub mod status_bar;
+pub mod terminal;
+pub mod widgets;
