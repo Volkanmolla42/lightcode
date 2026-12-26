@@ -1,6 +1,6 @@
 ; Inno Setup 6 installer script for lightcode
 #define MyAppName "lightcode"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "lightcode"
 #define MyAppExeName "lightcode.exe"
 

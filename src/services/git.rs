@@ -225,6 +225,33 @@ pub fn fetch(repo_root: &Path) -> Result<String, String> {
     run_git(repo_root, &["fetch", "--all", "--prune"])
 }
 
+pub fn list_branches(repo_root: &Path) -> Vec<String> {
+    let Ok(out) = run_git(repo_root, &["branch", "--list", "--format=%(refname:short)"]) else {
+        return Vec::new();
+    };
+    out.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub fn checkout_branch(repo_root: &Path, branch: &str) -> Result<String, String> {
+    let name = branch.trim();
+    if name.is_empty() {
+        return Err("Branch name cannot be empty.".to_string());
+    }
+    run_git(repo_root, &["checkout", name])
+}
+
+pub fn create_branch(repo_root: &Path, branch: &str) -> Result<String, String> {
+    let name = branch.trim();
+    if name.is_empty() {
+        return Err("Branch name cannot be empty.".to_string());
+    }
+    run_git(repo_root, &["checkout", "-b", name])
+}
+
 fn char_to_kind(c: char) -> GitChangeKind {
     match c {
         'M' => GitChangeKind::Modified,

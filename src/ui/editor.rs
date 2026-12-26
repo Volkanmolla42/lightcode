@@ -28,10 +28,12 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui) {
 
     let active_idx = app.active_tab.min(app.tabs.len().saturating_sub(1));
     let mut stage_action: Option<(String, bool)> = None;
+    let mut open_diff_action: Option<(String, bool, bool)> = None;
     let mut toggle_diff_split = false;
     let mut ts_sync: Option<(PathBuf, String)> = None;
     let mut ts_go_to_def: Option<(PathBuf, usize, usize)> = None;
     let mut ts_hovered_pos: Option<(PathBuf, usize, usize, egui::Pos2)> = None;
+    let mut new_cursor_pos: Option<(PathBuf, usize, usize)> = None;
 
     let syntax = &app.syntax;
     let word_wrap = app.word_wrap;
@@ -40,9 +42,33 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui) {
     let is_ts_file = TsServerClient::is_ts_js_file(&active_path);
     let active_diags = app.ts_server.diagnostics_for(&active_path);
 
+    let diff_files: Vec<(String, bool, bool)> = {
+        let mut v = Vec::new();
+        for e in &app.git_status.staged {
+            v.push((e.rel_path.clone(), true, false));
+        }
+        for e in &app.git_status.unstaged {
+            v.push((e.rel_path.clone(), false, false));
+        }
+        for e in &app.git_status.untracked {
+            v.push((e.rel_path.clone(), false, true));
+        }
+        v
+    };
+
+    let find_open = app.find_open;
+    let find_replace_open = app.find_replace_open;
+    let mut find_query = app.find_query.clone();
+    let mut find_replace_query = app.find_replace_query.clone();
+    let mut find_case_sensitive = app.find_case_sensitive;
+    let mut find_active_match = app.find_active_match;
+    let mut focus_find_input = app.focus_find_input;
+    let mut close_find = false;
+    let mut toggle_find_replace = false;
+
     let tab = &mut app.tabs[active_idx];
     let rel_path = tab.rel_path.clone();
-    let scroll_to_line = tab.scroll_to_line.take();
+    let mut scroll_to_line = tab.scroll_to_line.take();
 
     match &mut tab.content {
         TabContent::Error(msg) => {
@@ -60,6 +86,8 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui) {
             split_rows,
         } => {
             let is_commit_diff = rel_path.starts_with("commit:");
+            let change_rows = collect_diff_hunk_starts(split_rows);
+            let total_changes = change_rows.len();
             egui::Frame::none()
                 .fill(Palette::BG_SIDEBAR)
                 .inner_margin(egui::Margin::symmetric(12.0, 4.0))
@@ -77,6 +105,37 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui) {
                                 .size(11.5)
                                 .color(Palette::TEXT_MUTED),
                         );
+
+                        if !is_commit_diff && diff_files.len() > 1 {
+                            ui.add_space(6.0);
+                            let short_name = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                            let pos = diff_files
+                                .iter()
+                                .position(|(p, s, _)| p == &rel_path && s == staged)
+                                .map(|i| i + 1)
+                                .unwrap_or(1);
+                            egui::ComboBox::from_id_salt("diff_file_switcher")
+                                .selected_text(format!("{short_name} ({pos}/{})", diff_files.len()))
+                                .width(190.0)
+                                .show_ui(ui, |ui| {
+                                    for (p, s, u) in &diff_files {
+                                        let tag = if *s {
+                                            "[S]"
+                                        } else if *u {
+                                            "[U]"
+                                        } else {
+                                            "[M]"
+                                        };
+                                        let label = format!("{tag} {p}");
+                                        let selected = p == &rel_path && *s == *staged;
+                                        if ui.selectable_label(selected, label).clicked() && !selected
+                                        {
+                                            open_diff_action = Some((p.clone(), *s, *u));
+                                        }
+                                    }
+                                });
+                        }
+
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if !is_commit_diff {
@@ -124,6 +183,41 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui) {
                             {
                                 toggle_diff_split = true;
                             }
+
+                            if total_changes > 0 {
+                                let cur_idx = find_active_match.min(total_changes - 1);
+                                if widgets::ghost_icon_btn(
+                                    ui,
+                                    ph::ARROW_DOWN,
+                                    "Next Change",
+                                    22.0,
+                                    13.5,
+                                ) {
+                                    let next = (cur_idx + 1) % total_changes;
+                                    find_active_match = next;
+                                    scroll_to_line = Some(change_rows[next] + 1);
+                                }
+                                if widgets::ghost_icon_btn(
+                                    ui,
+                                    ph::ARROW_UP,
+                                    "Previous Change",
+                                    22.0,
+                                    13.5,
+                                ) {
+                                    let prev = if cur_idx == 0 {
+                                        total_changes - 1
+                                    } else {
+                                        cur_idx - 1
+                                    };
+                                    find_active_match = prev;
+                                    scroll_to_line = Some(change_rows[prev] + 1);
+                                }
+                                ui.label(
+                                    RichText::new(format!("{}/{}", cur_idx + 1, total_changes))
+                                        .size(11.0)
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                            }
                         });
                     });
                 });
@@ -147,6 +241,174 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui) {
             let rel_for_layouter = rel_path.clone();
             let viewport_w = ui.available_width();
             let editor_w = (viewport_w - gutter_w - 28.0).max(200.0);
+
+            let find_matches = if find_open && !find_query.is_empty() {
+                find_all_matches(text, &find_query, find_case_sensitive)
+            } else {
+                Vec::new()
+            };
+            if find_open {
+                let total = find_matches.len();
+                if total > 0 && find_active_match >= total {
+                    find_active_match = 0;
+                }
+                let mut jump_next = false;
+                let mut jump_prev = false;
+                let mut do_replace_one = false;
+                let mut do_replace_all = false;
+
+                egui::Frame::none()
+                    .fill(Palette::BG_MODAL)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER_STRONG))
+                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let chev = if find_replace_open {
+                                ph::CARET_DOWN
+                            } else {
+                                ph::CARET_RIGHT
+                            };
+                            if widgets::ghost_icon_btn(
+                                ui,
+                                chev,
+                                "Toggle Replace (Ctrl+H)",
+                                20.0,
+                                11.5,
+                            ) {
+                                toggle_find_replace = true;
+                            }
+                            let q_resp = ui.add(
+                                TextEdit::singleline(&mut find_query)
+                                    .hint_text("Find in file...")
+                                    .desired_width(210.0),
+                            );
+                            if focus_find_input {
+                                q_resp.request_focus();
+                                focus_find_input = false;
+                            }
+                            if q_resp.changed() {
+                                find_active_match = 0;
+                                if let Some(&(byte_start, _)) = find_matches.first() {
+                                    let ln = text[..byte_start]
+                                        .bytes()
+                                        .filter(|&b| b == b'\n')
+                                        .count()
+                                        + 1;
+                                    scroll_to_line = Some(ln);
+                                    *highlight_line = Some(ln);
+                                }
+                            }
+                            if (q_resp.has_focus() || q_resp.lost_focus())
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                if ui.input(|i| i.modifiers.shift) {
+                                    jump_prev = true;
+                                } else {
+                                    jump_next = true;
+                                }
+                            }
+                            if widgets::toggle_chip(ui, "Aa", "Match Case", find_case_sensitive) {
+                                find_case_sensitive = !find_case_sensitive;
+                                find_active_match = 0;
+                            }
+                            let count_lbl = if find_query.is_empty() {
+                                String::new()
+                            } else if total == 0 {
+                                "No results".to_string()
+                            } else {
+                                format!("{}/{}", find_active_match + 1, total)
+                            };
+                            ui.label(
+                                RichText::new(count_lbl)
+                                    .size(11.2)
+                                    .color(if total == 0 && !find_query.is_empty() {
+                                        Palette::ERROR
+                                    } else {
+                                        Palette::TEXT_MUTED
+                                    }),
+                            );
+                            if widgets::ghost_icon_btn(
+                                ui,
+                                ph::ARROW_UP,
+                                "Previous Match (Shift+Enter)",
+                                20.0,
+                                12.5,
+                            ) {
+                                jump_prev = true;
+                            }
+                            if widgets::ghost_icon_btn(
+                                ui,
+                                ph::ARROW_DOWN,
+                                "Next Match (Enter)",
+                                20.0,
+                                12.5,
+                            ) {
+                                jump_next = true;
+                            }
+                            if widgets::ghost_icon_btn(ui, ph::X, "Close (Esc)", 20.0, 12.0) {
+                                close_find = true;
+                            }
+                        });
+
+                        if find_replace_open {
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(26.0);
+                                ui.add(
+                                    TextEdit::singleline(&mut find_replace_query)
+                                        .hint_text("Replace with...")
+                                        .desired_width(210.0),
+                                );
+                                if widgets::primary_btn(ui, "Replace", 66.0, 22.0, total > 0) {
+                                    do_replace_one = true;
+                                }
+                                if widgets::primary_btn(ui, "All", 44.0, 22.0, total > 0) {
+                                    do_replace_all = true;
+                                }
+                            });
+                        }
+                    });
+
+                if total > 0 && jump_next {
+                    find_active_match = (find_active_match + 1) % total;
+                    let ln = text[..find_matches[find_active_match].0]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count()
+                        + 1;
+                    scroll_to_line = Some(ln);
+                    *highlight_line = Some(ln);
+                } else if total > 0 && jump_prev {
+                    find_active_match = if find_active_match == 0 {
+                        total - 1
+                    } else {
+                        find_active_match - 1
+                    };
+                    let ln = text[..find_matches[find_active_match].0]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count()
+                        + 1;
+                    scroll_to_line = Some(ln);
+                    *highlight_line = Some(ln);
+                }
+
+                if total > 0 && do_replace_one {
+                    let (s, e) = find_matches[find_active_match];
+                    text.replace_range(s..e, &find_replace_query);
+                    if is_ts_file {
+                        ts_sync = Some((active_path.clone(), text.clone()));
+                    }
+                } else if total > 0 && do_replace_all {
+                    for &(s, e) in find_matches.iter().rev() {
+                        text.replace_range(s..e, &find_replace_query);
+                    }
+                    find_active_match = 0;
+                    if is_ts_file {
+                        ts_sync = Some((active_path.clone(), text.clone()));
+                    }
+                }
+            }
 
             let mut scroll_area = if word_wrap {
                 ScrollArea::vertical()
@@ -200,9 +462,11 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui) {
                     }
 
                     // Active cursor line (1-based) for VS Code active line highlight
-                    let cursor_line = output
-                        .cursor_range
-                        .map(|cr| char_index_to_line_col(text, cr.primary.ccursor.index).0);
+                    let cursor_line = output.cursor_range.map(|cr| {
+                        let (ln, col) = char_index_to_line_col(text, cr.primary.ccursor.index);
+                        new_cursor_pos = Some((active_path.clone(), ln, col));
+                        ln
+                    });
 
                     // TS Server Hover (quickinfo) & Ctrl+Click Go to Definition
                     if is_ts_file {
@@ -336,11 +600,28 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui) {
         app.save_persisted_state();
     }
 
+    app.find_query = find_query;
+    app.find_replace_query = find_replace_query;
+    app.find_case_sensitive = find_case_sensitive;
+    app.find_active_match = find_active_match;
+    app.focus_find_input = focus_find_input;
+    if close_find {
+        app.find_open = false;
+        app.find_replace_open = false;
+    }
+    if toggle_find_replace {
+        app.find_replace_open = !app.find_replace_open;
+    }
+    if let Some(pos) = new_cursor_pos {
+        app.last_cursor_pos = Some(pos);
+    }
+
     if let Some((path, content)) = ts_sync {
-        if let Some(root) = app.root_path.clone() {
-            app.ts_server.ensure_started(&root, app.egui_ctx.clone());
-            app.ts_server.open_or_update(&path, &content);
-        }
+        app.ts_pending_sync = Some((path, content, Instant::now()));
+    }
+
+    if let Some((p, s, u)) = open_diff_action {
+        app.open_diff(p, s, u);
     }
 
     if let Some((path, line, col)) = ts_go_to_def {
@@ -723,6 +1004,49 @@ fn draw_diagonal_hatch(ui: &Ui, rect: Rect, bg: Color32, stroke: Stroke) {
         );
         x += step;
     }
+}
+
+fn collect_diff_hunk_starts(rows: &[git_svc::SplitDiffRow]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut in_change = false;
+    for (i, r) in rows.iter().enumerate() {
+        let is_change = !r.is_banner
+            && (r.left_kind == DiffLineKind::Remove || r.right_kind == DiffLineKind::Add);
+        if is_change && !in_change {
+            starts.push(i);
+            in_change = true;
+        } else if !is_change {
+            in_change = false;
+        }
+    }
+    starts
+}
+
+fn find_all_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if case_sensitive {
+        let mut start = 0;
+        while let Some(pos) = text[start..].find(query) {
+            let abs = start + pos;
+            out.push((abs, abs + query.len()));
+            start = abs + query.len().max(1);
+        }
+    } else {
+        let hay = text.to_lowercase();
+        let needle = query.to_lowercase();
+        if hay.len() == text.len() && needle.len() == query.len() {
+            let mut start = 0;
+            while let Some(pos) = hay[start..].find(&needle) {
+                let abs = start + pos;
+                out.push((abs, abs + needle.len()));
+                start = abs + needle.len().max(1);
+            }
+        }
+    }
+    out
 }
 
 fn detect_indent_step(rel_path: &str, text: &str) -> usize {

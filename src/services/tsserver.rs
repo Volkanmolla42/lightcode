@@ -40,6 +40,15 @@ pub struct TsLocation {
 }
 
 #[derive(Debug, Clone)]
+pub struct TsReference {
+    pub file: PathBuf,
+    pub line: usize,
+    #[allow(dead_code)]
+    pub col: usize,
+    pub line_text: String,
+}
+
+#[derive(Debug, Clone)]
 enum PendingRequest {
     QuickInfo {
         file_key: String,
@@ -47,6 +56,7 @@ enum PendingRequest {
         col: usize,
     },
     Definition,
+    References,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +78,9 @@ pub struct TsServerClient {
     pending: Arc<Mutex<HashMap<u64, PendingRequest>>>,
     latest_hover: Arc<Mutex<Option<TsHoverInfo>>>,
     pending_jump: Arc<Mutex<Option<TsLocation>>>,
+    references: Arc<Mutex<Vec<TsReference>>>,
+    references_symbol: Arc<Mutex<String>>,
+    references_updated: Arc<Mutex<bool>>,
 }
 
 impl TsServerClient {
@@ -82,6 +95,9 @@ impl TsServerClient {
             pending: Arc::new(Mutex::new(HashMap::new())),
             latest_hover: Arc::new(Mutex::new(None)),
             pending_jump: Arc::new(Mutex::new(None)),
+            references: Arc::new(Mutex::new(Vec::new())),
+            references_symbol: Arc::new(Mutex::new(String::new())),
+            references_updated: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -137,7 +153,12 @@ impl TsServerClient {
                     let pending = Arc::clone(&self.pending);
                     let hover = Arc::clone(&self.latest_hover);
                     let jump = Arc::clone(&self.pending_jump);
-                    thread::spawn(move || reader_loop(out, diags, st, pending, hover, jump, ctx));
+                    let refs = Arc::clone(&self.references);
+                    let ref_sym = Arc::clone(&self.references_symbol);
+                    let ref_upd = Arc::clone(&self.references_updated);
+                    thread::spawn(move || {
+                        reader_loop(out, diags, st, pending, hover, jump, refs, ref_sym, ref_upd, ctx)
+                    });
                 }
 
                 self.stdin = stdin;
@@ -248,6 +269,54 @@ impl TsServerClient {
         }
     }
 
+    pub fn request_references(&mut self, file: &Path, line: usize, col: usize) {
+        if self.stdin.is_none() || !Self::is_ts_js_file(file) {
+            return;
+        }
+        let file_str = normalize_ts_path(file);
+        let seq = self.next_seq();
+        if let Ok(mut p) = self.pending.lock() {
+            p.insert(seq, PendingRequest::References);
+        }
+        let req = json!({
+            "seq": seq,
+            "type": "request",
+            "command": "references",
+            "arguments": {
+                "file": file_str,
+                "line": line,
+                "offset": col
+            }
+        });
+        self.send_json(&req);
+    }
+
+    pub fn take_references_updated(&self) -> bool {
+        let Ok(mut flag) = self.references_updated.lock() else {
+            return false;
+        };
+        if *flag {
+            *flag = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn references_list(&self) -> (String, Vec<TsReference>) {
+        let sym = self
+            .references_symbol
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let list = self
+            .references
+            .lock()
+            .map(|r| r.clone())
+            .unwrap_or_default();
+        (sym, list)
+    }
+
     pub fn take_pending_jump(&self) -> Option<TsLocation> {
         self.pending_jump.lock().ok()?.take()
     }
@@ -325,6 +394,15 @@ impl TsServerClient {
         if let Ok(mut j) = self.pending_jump.lock() {
             *j = None;
         }
+        if let Ok(mut r) = self.references.lock() {
+            r.clear();
+        }
+        if let Ok(mut s) = self.references_symbol.lock() {
+            s.clear();
+        }
+        if let Ok(mut f) = self.references_updated.lock() {
+            *f = false;
+        }
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -385,6 +463,9 @@ fn reader_loop<R: Read>(
     pending: Arc<Mutex<HashMap<u64, PendingRequest>>>,
     latest_hover: Arc<Mutex<Option<TsHoverInfo>>>,
     pending_jump: Arc<Mutex<Option<TsLocation>>>,
+    references: Arc<Mutex<Vec<TsReference>>>,
+    references_symbol: Arc<Mutex<String>>,
+    references_updated: Arc<Mutex<bool>>,
     ctx: egui::Context,
 ) {
     let mut buf = BufReader::new(reader);
@@ -423,7 +504,16 @@ fn reader_loop<R: Read>(
         }
 
         if let Ok(msg) = serde_json::from_slice::<Value>(&payload) {
-            handle_tsserver_message(&msg, &diagnostics, &pending, &latest_hover, &pending_jump);
+            handle_tsserver_message(
+                &msg,
+                &diagnostics,
+                &pending,
+                &latest_hover,
+                &pending_jump,
+                &references,
+                &references_symbol,
+                &references_updated,
+            );
             ctx.request_repaint();
         }
     }
@@ -435,16 +525,28 @@ fn reader_loop<R: Read>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_tsserver_message(
     msg: &Value,
     diagnostics: &Arc<Mutex<HashMap<String, Vec<TsDiagnostic>>>>,
     pending: &Arc<Mutex<HashMap<u64, PendingRequest>>>,
     latest_hover: &Arc<Mutex<Option<TsHoverInfo>>>,
     pending_jump: &Arc<Mutex<Option<TsLocation>>>,
+    references: &Arc<Mutex<Vec<TsReference>>>,
+    references_symbol: &Arc<Mutex<String>>,
+    references_updated: &Arc<Mutex<bool>>,
 ) {
     match msg.get("type").and_then(Value::as_str) {
         Some("event") => handle_event(msg, diagnostics),
-        Some("response") => handle_response(msg, pending, latest_hover, pending_jump),
+        Some("response") => handle_response(
+            msg,
+            pending,
+            latest_hover,
+            pending_jump,
+            references,
+            references_symbol,
+            references_updated,
+        ),
         _ => {}
     }
 }
@@ -505,6 +607,9 @@ fn handle_response(
     pending: &Arc<Mutex<HashMap<u64, PendingRequest>>>,
     latest_hover: &Arc<Mutex<Option<TsHoverInfo>>>,
     pending_jump: &Arc<Mutex<Option<TsLocation>>>,
+    references: &Arc<Mutex<Vec<TsReference>>>,
+    references_symbol: &Arc<Mutex<String>>,
+    references_updated: &Arc<Mutex<bool>>,
 ) {
     let Some(req_seq) = msg.get("request_seq").and_then(Value::as_u64) else {
         return;
@@ -583,6 +688,55 @@ fn handle_response(
                 });
             }
         }
+        PendingRequest::References => {
+            let mut list = Vec::new();
+            let mut symbol = String::new();
+            if success {
+                if let Some(body) = msg.get("body") {
+                    symbol = body
+                        .get("symbolName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(refs) = body.get("refs").and_then(Value::as_array) {
+                        for item in refs {
+                            let Some(file) = item.get("file").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let line = item
+                                .pointer("/start/line")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1) as usize;
+                            let col = item
+                                .pointer("/start/offset")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1) as usize;
+                            let line_text = item
+                                .get("lineText")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            list.push(TsReference {
+                                file: PathBuf::from(file),
+                                line,
+                                col,
+                                line_text,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Ok(mut r) = references.lock() {
+                *r = list;
+            }
+            if let Ok(mut s) = references_symbol.lock() {
+                *s = symbol;
+            }
+            if let Ok(mut f) = references_updated.lock() {
+                *f = true;
+            }
+        }
     }
 }
 
@@ -609,6 +763,9 @@ mod tests {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let hover = Arc::new(Mutex::new(None));
         let jump = Arc::new(Mutex::new(None));
+        let refs = Arc::new(Mutex::new(Vec::new()));
+        let ref_sym = Arc::new(Mutex::new(String::new()));
+        let ref_upd = Arc::new(Mutex::new(false));
         let event = json!({
             "type": "event",
             "event": "semanticDiag",
@@ -622,7 +779,7 @@ mod tests {
                 }]
             }
         });
-        handle_tsserver_message(&event, &map, &pending, &hover, &jump);
+        handle_tsserver_message(&event, &map, &pending, &hover, &jump, &refs, &ref_sym, &ref_upd);
         let locked = map.lock().unwrap();
         let diags = locked.get("c:/proj/src/app.ts").unwrap();
         assert_eq!(diags.len(), 1);
@@ -632,11 +789,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_quickinfo_and_definition_responses() {
+    fn parses_quickinfo_definition_and_references_responses() {
         let map = Arc::new(Mutex::new(HashMap::new()));
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let hover = Arc::new(Mutex::new(None));
         let jump = Arc::new(Mutex::new(None));
+        let refs = Arc::new(Mutex::new(Vec::new()));
+        let ref_sym = Arc::new(Mutex::new(String::new()));
+        let ref_upd = Arc::new(Mutex::new(false));
 
         pending.lock().unwrap().insert(
             10,
@@ -655,7 +815,7 @@ mod tests {
                 "documentation": "Total items"
             }
         });
-        handle_tsserver_message(&qi, &map, &pending, &hover, &jump);
+        handle_tsserver_message(&qi, &map, &pending, &hover, &jump, &refs, &ref_sym, &ref_upd);
         let h = hover.lock().unwrap().clone().unwrap();
         assert_eq!(h.display_string, "const count: number");
         assert_eq!(h.documentation, "Total items");
@@ -670,9 +830,29 @@ mod tests {
                 "start": { "line": 15, "offset": 1 }
             }]
         });
-        handle_tsserver_message(&def, &map, &pending, &hover, &jump);
+        handle_tsserver_message(&def, &map, &pending, &hover, &jump, &refs, &ref_sym, &ref_upd);
         let loc = jump.lock().unwrap().clone().unwrap();
         assert_eq!(loc.file, PathBuf::from("C:/proj/types.ts"));
         assert_eq!(loc.line, 15);
+
+        pending.lock().unwrap().insert(12, PendingRequest::References);
+        let ref_msg = json!({
+            "type": "response",
+            "request_seq": 12,
+            "success": true,
+            "body": {
+                "symbolName": "myHelper",
+                "refs": [{
+                    "file": "C:/proj/a.ts",
+                    "start": { "line": 8, "offset": 12 },
+                    "lineText": "  return myHelper(x);"
+                }]
+            }
+        });
+        handle_tsserver_message(&ref_msg, &map, &pending, &hover, &jump, &refs, &ref_sym, &ref_upd);
+        assert!(*ref_upd.lock().unwrap());
+        assert_eq!(*ref_sym.lock().unwrap(), "myHelper");
+        assert_eq!(refs.lock().unwrap().len(), 1);
+        assert_eq!(refs.lock().unwrap()[0].line, 8);
     }
 }

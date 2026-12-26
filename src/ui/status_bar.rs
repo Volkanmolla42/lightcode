@@ -1,11 +1,16 @@
-use egui::{Align, CursorIcon, Layout, RichText, Ui};
+use egui::{Align, Align2, CursorIcon, FontId, Layout, Order, RichText, Rounding, Sense, Stroke, TextEdit, Ui, Vec2};
 use egui_phosphor::regular as ph;
 
 use crate::app::LightCodeApp;
 use crate::services::tsserver::TsServerState;
 use crate::theme::Palette;
+use crate::ui::widgets;
 
 pub fn draw(app: &mut LightCodeApp, ui: &mut Ui) {
+    let mut checkout_branch: Option<String> = None;
+    let mut create_branch: Option<String> = None;
+    let mut branch_anchor_pos: Option<egui::Pos2> = None;
+
     ui.horizontal(|ui| {
         if app.git_status.is_repo {
             let text = format!(
@@ -17,7 +22,21 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui) {
                 ph::ARROW_DOWN,
                 app.git_status.behind
             );
-            ui.label(RichText::new(text).size(11.5).color(Palette::TEXT));
+            let resp = ui
+                .add(
+                    egui::Label::new(RichText::new(text).size(11.5).color(Palette::TEXT))
+                        .sense(Sense::click()),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Switch or Create Branch");
+            branch_anchor_pos = Some(resp.rect.left_top());
+            if resp.clicked() {
+                app.branch_popup_open = !app.branch_popup_open;
+                if app.branch_popup_open {
+                    app.refresh_branch_list();
+                    app.new_branch_name.clear();
+                }
+            }
         } else {
             ui.label(RichText::new("lightcode").size(11.5).color(Palette::TEXT_MUTED));
         }
@@ -95,10 +114,130 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui) {
             }
             ui.add_space(10.0);
             ui.label(
-                RichText::new("Ctrl+P: Open  |  Ctrl+\": Terminal  |  Ctrl+B: Sidebar")
+                RichText::new("Ctrl+P: Open  |  Ctrl+F: Find  |  Ctrl+\": Terminal")
                     .size(11.0)
                     .color(Palette::TEXT_MUTED),
             );
         });
     });
+
+    if app.branch_popup_open && app.git_status.is_repo {
+        let anchor = branch_anchor_pos.unwrap_or_else(|| {
+            egui::pos2(12.0, ui.ctx().screen_rect().bottom() - 26.0)
+        });
+        let mut close_popup = false;
+        let current_branch = app.git_status.branch.clone();
+        let branches = app.branch_list.clone();
+
+        egui::Area::new(egui::Id::new("status_branch_switcher"))
+            .order(Order::Foreground)
+            .fixed_pos(egui::pos2(anchor.x.max(8.0), anchor.y - 6.0))
+            .pivot(Align2::LEFT_BOTTOM)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::none()
+                    .fill(Palette::BG_MODAL)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER_STRONG))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(egui::Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(250.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{}  Branches", ph::GIT_BRANCH))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Palette::TEXT_BRIGHT),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::ghost_icon_btn(ui, ph::X, "Close", 20.0, 12.0) {
+                                    close_popup = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                TextEdit::singleline(&mut app.new_branch_name)
+                                    .hint_text("New branch name...")
+                                    .desired_width(180.0),
+                            );
+                            let enter = (resp.has_focus() || resp.lost_focus())
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let can_create = !app.new_branch_name.trim().is_empty();
+                            if widgets::primary_btn(ui, "Create", 56.0, 22.0, can_create)
+                                || (enter && can_create)
+                            {
+                                create_branch = Some(app.new_branch_name.trim().to_string());
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        widgets::hairline(ui);
+                        ui.add_space(4.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("branch_list_scroll")
+                            .max_height(200.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for br in &branches {
+                                    let is_cur = *br == current_branch;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(244.0, 24.0),
+                                        Sense::click(),
+                                    );
+                                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                    if is_cur {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            Rounding::same(3.0),
+                                            Palette::BG_SELECTED,
+                                        );
+                                    } else if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            Rounding::same(3.0),
+                                            Palette::BG_HOVER,
+                                        );
+                                    }
+                                    let prefix = if is_cur {
+                                        ph::CHECK
+                                    } else {
+                                        ph::GIT_BRANCH
+                                    };
+                                    ui.painter().text(
+                                        egui::pos2(rect.left() + 8.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        format!("{prefix}  {br}"),
+                                        FontId::proportional(12.2),
+                                        if is_cur {
+                                            Palette::TEXT_BRIGHT
+                                        } else {
+                                            Palette::TEXT
+                                        },
+                                    );
+                                    if resp.clicked() && !is_cur {
+                                        checkout_branch = Some(br.clone());
+                                    }
+                                }
+                            });
+
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close_popup = true;
+                        }
+                    });
+            });
+
+        if close_popup {
+            app.branch_popup_open = false;
+        }
+    }
+
+    if let Some(br) = checkout_branch {
+        app.git_checkout_branch(&br);
+    }
+    if let Some(br) = create_branch {
+        app.git_create_branch(&br);
+    }
 }

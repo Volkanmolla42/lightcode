@@ -90,6 +90,42 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui, max_h: f32) {
                 app.bottom_tab = BottomTab::Problems;
             }
 
+            let (_ref_sym, ref_list) = app.ts_server.references_list();
+            let ref_label = if ref_list.is_empty() {
+                "References".to_string()
+            } else {
+                format!("References ({})", ref_list.len())
+            };
+            let ref_w = (ref_label.len() as f32 * 6.4 + 18.0).max(76.0);
+            let (ref_rect, ref_resp) =
+                ui.allocate_exact_size(Vec2::new(ref_w, 22.0), Sense::click());
+            let ref_resp = ref_resp.on_hover_cursor(CursorIcon::PointingHand);
+            let ref_active = app.bottom_tab == BottomTab::References;
+            if ref_active {
+                ui.painter().rect_filled(
+                    ref_rect,
+                    Rounding::same(3.0),
+                    Color32::from_rgb(0x2B, 0x2B, 0x2B),
+                );
+            } else if ref_resp.hovered() {
+                ui.painter()
+                    .rect_filled(ref_rect, Rounding::same(3.0), Palette::BG_HOVER);
+            }
+            ui.painter().text(
+                ref_rect.center(),
+                Align2::CENTER_CENTER,
+                &ref_label,
+                FontId::proportional(11.8),
+                if ref_active {
+                    Palette::TEXT_BRIGHT
+                } else {
+                    Palette::TEXT_MUTED
+                },
+            );
+            if ref_resp.clicked() {
+                app.bottom_tab = BottomTab::References;
+            }
+
             let term_active = app.bottom_tab == BottomTab::Terminal;
             let any_busy = app.any_terminal_busy();
             let (tab_rect, tab_resp) = ui.allocate_exact_size(Vec2::new(66.0, 22.0), Sense::click());
@@ -327,6 +363,10 @@ pub fn draw(app: &mut LightCodeApp, ui: &mut Ui, max_h: f32) {
         draw_problems_body(app, ui, body_rect);
         return;
     }
+    if app.bottom_tab == BottomTab::References {
+        draw_references_body(app, ui, body_rect);
+        return;
+    }
 
     if app.terminals.is_empty() {
         app.spawn_terminal();
@@ -511,6 +551,86 @@ fn draw_problems_body(app: &mut LightCodeApp, ui: &mut Ui, body_rect: Rect) {
                         if let Some(tab) = &active_tab {
                             jump = Some((tab.path.clone(), tab.rel_path.clone(), d.line));
                         }
+                    }
+                }
+            });
+    });
+
+    if let Some((path, rel, line)) = jump {
+        app.open_file(path, rel, Some(line));
+    }
+}
+
+fn draw_references_body(app: &mut LightCodeApp, ui: &mut Ui, body_rect: Rect) {
+    let mut jump: Option<(std::path::PathBuf, String, usize)> = None;
+    let (sym, refs) = app.ts_server.references_list();
+    let root = app.root_path.clone();
+
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+        ui.set_clip_rect(body_rect);
+        if refs.is_empty() {
+            ui.label(
+                RichText::new("Press Shift+F12 on a TypeScript symbol to find all references.")
+                    .size(12.0)
+                    .color(Palette::TEXT_MUTED),
+            );
+            return;
+        }
+        if !sym.is_empty() {
+            ui.label(
+                RichText::new(format!("{}  {} references for '{sym}'", ph::MAGNIFYING_GLASS, refs.len()))
+                    .size(11.5)
+                    .color(Palette::ACCENT_HOVER),
+            );
+            ui.add_space(2.0);
+        }
+        ScrollArea::vertical()
+            .id_salt("references_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let row_w = body_rect.width() - 8.0;
+                for r in &refs {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, 22.0), Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, Rounding::same(3.0), Palette::BG_HOVER);
+                    }
+                    let rel = root
+                        .as_deref()
+                        .map(|rt| crate::services::fs::to_rel_slash(rt, &r.file))
+                        .unwrap_or_else(|| r.file.to_string_lossy().to_string());
+                    let loc = format!("{rel}:{}", r.line);
+                    let loc_w = 210.0_f32.min(row_w * 0.42);
+                    let loc_clip = Rect::from_min_max(
+                        egui::pos2(rect.left() + 8.0, rect.top()),
+                        egui::pos2(rect.left() + loc_w, rect.bottom()),
+                    );
+                    widgets::draw_clipped_text(
+                        ui,
+                        loc_clip,
+                        egui::pos2(rect.left() + 8.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &loc,
+                        FontId::monospace(11.2),
+                        Palette::ACCENT_HOVER,
+                    );
+                    let code_clip = Rect::from_min_max(
+                        egui::pos2(rect.left() + loc_w + 10.0, rect.top()),
+                        egui::pos2(rect.right() - 8.0, rect.bottom()),
+                    );
+                    widgets::draw_clipped_text(
+                        ui,
+                        code_clip,
+                        egui::pos2(rect.left() + loc_w + 10.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &r.line_text,
+                        FontId::monospace(11.5),
+                        Palette::TEXT,
+                    );
+                    if resp.on_hover_text(format!("{loc}\n{}", r.line_text)).clicked() {
+                        jump = Some((r.file.clone(), rel, r.line));
                     }
                 }
             });

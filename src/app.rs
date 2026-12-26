@@ -23,6 +23,7 @@ use crate::worker::{BackgroundWorker, WorkerEvent, WorkerTask};
 pub enum BottomTab {
     Terminal,
     Problems,
+    References,
 }
 
 pub struct TerminalTab {
@@ -72,12 +73,24 @@ pub struct LightCodeApp {
     pub search_error: Option<String>,
     pub focus_search_input: bool,
 
+    // In-file Find & Replace (Ctrl+F / Ctrl+H)
+    pub find_open: bool,
+    pub find_replace_open: bool,
+    pub find_query: String,
+    pub find_replace_query: String,
+    pub find_case_sensitive: bool,
+    pub find_active_match: usize,
+    pub focus_find_input: bool,
+
     // Source Control
     pub git_status: GitStatusSnapshot,
     pub git_log: Vec<CommitEntry>,
     pub git_changes_open: bool,
     pub git_graph_open: bool,
     pub commit_message: String,
+    pub branch_popup_open: bool,
+    pub branch_list: Vec<String>,
+    pub new_branch_name: String,
 
     // Quick Open (Ctrl+P)
     pub quick_open_visible: bool,
@@ -99,6 +112,8 @@ pub struct LightCodeApp {
     pub ts_hover_target: Option<(PathBuf, usize, usize)>,
     pub ts_hover_since: Option<Instant>,
     pub ts_hover_requested: bool,
+    pub ts_pending_sync: Option<(PathBuf, String, Instant)>,
+    pub last_cursor_pos: Option<(PathBuf, usize, usize)>,
 
     // Live File Watcher (Auto-Reload)
     pub watcher: WorkspaceWatcher,
@@ -152,11 +167,21 @@ impl LightCodeApp {
             search_truncated: false,
             search_error: None,
             focus_search_input: false,
+            find_open: false,
+            find_replace_open: false,
+            find_query: String::new(),
+            find_replace_query: String::new(),
+            find_case_sensitive: false,
+            find_active_match: 0,
+            focus_find_input: false,
             git_status: GitStatusSnapshot::default(),
             git_log: Vec::new(),
             git_changes_open: true,
             git_graph_open: true,
             commit_message: String::new(),
+            branch_popup_open: false,
+            branch_list: Vec::new(),
+            new_branch_name: String::new(),
             quick_open_visible: false,
             quick_open_query: String::new(),
             quick_open_selected: 0,
@@ -172,6 +197,8 @@ impl LightCodeApp {
             ts_hover_target: None,
             ts_hover_since: None,
             ts_hover_requested: false,
+            ts_pending_sync: None,
+            last_cursor_pos: None,
             watcher: WorkspaceWatcher::new(),
             watcher_pending_files: HashSet::new(),
             watcher_pending_tree: false,
@@ -866,6 +893,47 @@ impl LightCodeApp {
         }
     }
 
+    pub fn open_references_panel(&mut self) {
+        self.terminal_open = true;
+        self.bottom_tab = BottomTab::References;
+    }
+
+    pub fn refresh_branch_list(&mut self) {
+        if let Some(root) = self.root_path.clone() {
+            self.branch_list = git_svc::list_branches(&root);
+        } else {
+            self.branch_list.clear();
+        }
+    }
+
+    pub fn git_checkout_branch(&mut self, branch: &str) {
+        if let Some(root) = self.root_path.clone() {
+            match git_svc::checkout_branch(&root, branch) {
+                Ok(_) => {
+                    self.branch_popup_open = false;
+                    self.set_toast(format!("Switched to branch '{branch}'"), false);
+                    self.refresh_workspace();
+                }
+                Err(e) => self.set_toast(format!("Checkout failed: {e}"), true),
+            }
+        }
+    }
+
+    pub fn git_create_branch(&mut self, name: &str) {
+        if let Some(root) = self.root_path.clone() {
+            let trimmed = name.trim().to_string();
+            match git_svc::create_branch(&root, &trimmed) {
+                Ok(_) => {
+                    self.new_branch_name.clear();
+                    self.branch_popup_open = false;
+                    self.set_toast(format!("Created & switched to '{trimmed}'"), false);
+                    self.refresh_workspace();
+                }
+                Err(e) => self.set_toast(format!("Create branch failed: {e}"), true),
+            }
+        }
+    }
+
     pub fn open_problems_panel(&mut self) {
         if self.terminal_open && self.bottom_tab == BottomTab::Problems {
             self.terminal_open = false;
@@ -1100,6 +1168,19 @@ impl LightCodeApp {
     }
 
     fn poll_ts_jumps(&mut self) {
+        if let Some((_, _, at)) = &self.ts_pending_sync {
+            if at.elapsed() >= Duration::from_millis(260) {
+                if let Some((path, content, _)) = self.ts_pending_sync.take() {
+                    if let Some(root) = self.root_path.clone() {
+                        self.ts_server.ensure_started(&root, self.egui_ctx.clone());
+                        self.ts_server.open_or_update(&path, &content);
+                    }
+                }
+            }
+        }
+        if self.ts_server.take_references_updated() {
+            self.open_references_panel();
+        }
         if let Some(loc) = self.ts_server.take_pending_jump() {
             if loc.file.is_file() {
                 let rel = self
@@ -1212,6 +1293,10 @@ impl LightCodeApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let mut open_quick = false;
+        let mut open_find = false;
+        let mut open_replace = false;
+        let mut close_find = false;
+        let mut find_refs = false;
         let mut toggle_term = false;
         let mut toggle_sidebar = false;
         let mut close_active = false;
@@ -1227,6 +1312,18 @@ impl LightCodeApp {
             let shift = i.modifiers.shift;
             if ctrl && !shift && i.key_pressed(Key::P) {
                 open_quick = true;
+            }
+            if ctrl && !shift && i.key_pressed(Key::F) {
+                open_find = true;
+            }
+            if ctrl && !shift && i.key_pressed(Key::H) {
+                open_replace = true;
+            }
+            if i.key_pressed(Key::Escape) && self.find_open {
+                close_find = true;
+            }
+            if shift && i.key_pressed(Key::F12) {
+                find_refs = true;
             }
             if ctrl && (i.key_pressed(Key::Backtick) || i.key_pressed(Key::Quote)) {
                 toggle_term = true;
@@ -1263,6 +1360,29 @@ impl LightCodeApp {
             }
         });
 
+        if open_find {
+            self.find_open = true;
+            self.focus_find_input = true;
+        }
+        if open_replace {
+            self.find_open = true;
+            self.find_replace_open = true;
+            self.focus_find_input = true;
+        }
+        if close_find {
+            self.find_open = false;
+            self.find_replace_open = false;
+        }
+        if find_refs {
+            if let Some((path, line, col)) = self.last_cursor_pos.clone() {
+                if TsServerClient::is_ts_js_file(&path) {
+                    if let Some(root) = self.root_path.clone() {
+                        self.ts_server.ensure_started(&root, self.egui_ctx.clone());
+                        self.ts_server.request_references(&path, line, col);
+                    }
+                }
+            }
+        }
         if open_quick {
             self.quick_open_visible = !self.quick_open_visible;
             if self.quick_open_visible {
@@ -1322,6 +1442,7 @@ impl eframe::App for LightCodeApp {
 
         if self.worker.pending_jobs > 0
             || self.watcher_last_event.is_some()
+            || self.ts_pending_sync.is_some()
             || (self.ts_hover_since.is_some() && !self.ts_hover_requested)
         {
             ctx.request_repaint_after(Duration::from_millis(80));
